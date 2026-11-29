@@ -90,7 +90,7 @@ export function qcReport(state) {
   const reasons = [...errors].sort((a, b) => b[1] - a[1]).slice(0, 5)
     .map(([code, count]) => `Mã ${code}: ${count} người`);
   const explanation = s.status === 'delivery_blocked'
-    ? '\nĐã dừng: Zalo liên tiếp từ chối nhận tin riêng (123/126/127). Quét được UID nhóm không đồng nghĩa được phép nhắn riêng; cần kiểm tra quyền nhận tin hoặc hạn chế tài khoản trên Zalo.'
+    ? '\nLượt cũ đã dừng sau 5 lỗi người nhận. Bản hiện tại tiếp tục với UID tiếp theo khi gặp lỗi 123/126/127; các mã này không đủ để kết luận toàn bộ tài khoản bị chặn.'
     : s.status === 'rate_limited' ? '\nĐã dừng: Zalo giới hạn gửi tin (429). Chờ tài khoản hết giới hạn trước khi tạo lượt mới.' : '';
   const scans = (s.scans || []).filter((scan) => scan.completeness !== 'full').map((scan) =>
     `${scan.name}: ${scan.completeness === 'error' ? 'quét lỗi' : `${scan.count}/${scan.total ?? '?'} UID, ${scan.paginationError ? 'lỗi phân trang; ' : ''}${scan.completeness === 'unknown' ? 'chưa xác định đầy đủ' : 'chưa đầy đủ'}`}`);
@@ -159,7 +159,6 @@ export async function runQcCampaign({ api, store, groups, actor, chat, content, 
       await notify(`📣 Bắt đầu gửi quảng cáo tới ${uids.size} thành viên duy nhất thuộc ${groups.length} nhóm: ${groups.map((g) => g.name).join(', ')}.`);
       state.status = 'sending'; store.save();
       let lastFinished = null;
-      let consecutiveRefusals = 0;
       for (const recipient of state.recipients) {
         if (state.stopRequested) break;
         if (lastFinished !== null) await sleep(Math.max(0, 1000 - (Date.now() - lastFinished)));
@@ -188,12 +187,8 @@ export async function runQcCampaign({ api, store, groups, actor, chat, content, 
           recipient.status = classifyQcReceipt(result.receipt);
           if (isQcSessionLost(error)) { state.status = 'session_lost'; state.stopRequested = true; }
         }
-        consecutiveRefusals = recipient.status === 'failed' && ['123', '126', '127'].includes(recipient.errorCode)
-          ? consecutiveRefusals + 1 : 0;
         if (!state.stopRequested && (Number(error?.status) === 429 || recipient.errorCode === '429')) {
           state.status = 'rate_limited'; state.stopRequested = true;
-        } else if (!state.stopRequested && consecutiveRefusals >= 5) {
-          state.status = 'delivery_blocked'; state.stopRequested = true;
         }
         lastFinished = Date.now(); store.save();
       }
