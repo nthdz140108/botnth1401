@@ -140,7 +140,11 @@ export async function handleAutoDownloadCommand(api, message, aliasCommand, grou
   }
 
   const status = groupSettings[threadId].enableDownload;
-  await sendMessageStateQuote(api, message, `Chức năng download tự động đã được ${status ? "bật" : "tắt"}!`, status, 30000);
+  const botInactive = status && groupSettings[threadId].activeBot !== true;
+  const caption = botInactive
+    ? `Đã bật cài đặt download tự động, nhưng bot đang tắt trong nhóm/cộng đồng này nên chưa tự tải link. Dùng ${prefix}bot on để kích hoạt bot.`
+    : `Chức năng download tự động đã được ${status ? "bật" : "tắt"}!`;
+  await sendMessageStateQuote(api, message, caption, status && !botInactive, 30000);
   return true;
 }
 
