@@ -1,6 +1,6 @@
 import { MessageType } from "../../api-zalo/models/Message.js";
 
-import { readRoster, completeRoster, loadProfileNames } from "./roster-service.js";
+import { loadGroupRoster } from "./roster-service.js";
 const MESSAGE_INTERVAL_MS = 1000;
 const MEMBERS_PER_MESSAGE = 20;
 const MEMBER_TEXT_BUDGET = 2800;
@@ -81,13 +81,11 @@ export async function getUserCommand(api, message, context = {}) {
     let roster;
     try {
       // Bypass the display/cache mapper: it may retain only a subset of fields.
-      roster = readRoster(await api.getGroupInfo(threadId), threadId);
+      roster = await loadGroupRoster(api, threadId);
     } catch {
       await send("Không lấy được danh sách thành viên nhóm. Zalo có thể đã từ chối quyền truy cập; hãy kiểm tra quyền của bot và thử lại.");
       return { status: "unavailable" };
     }
-    await completeRoster(api, threadId, roster);
-    await loadProfileNames(api, roster.members);
     const count = roster.members.length;
     const countText = roster.total === null ? String(count) : `${count}/${roster.total}`;
     const notice = roster.total === null

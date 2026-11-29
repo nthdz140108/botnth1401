@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { readRoster, completeRoster } from '../info-service/roster-service.js';
+import { loadGroupRoster } from '../info-service/roster-service.js';
 
 const ACTIVE = new Set(['selecting', 'content', 'preparing', 'queued', 'scanning', 'sending', 'stopping']);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -93,7 +93,7 @@ export function qcReport(state) {
     ? '\nLượt cũ đã dừng sau 5 lỗi người nhận. Bản hiện tại tiếp tục với UID tiếp theo khi gặp lỗi 123/126/127; các mã này không đủ để kết luận toàn bộ tài khoản bị chặn.'
     : s.status === 'rate_limited' ? '\nĐã dừng: Zalo giới hạn gửi tin (429). Chờ tài khoản hết giới hạn trước khi tạo lượt mới.' : '';
   const scans = (s.scans || []).filter((scan) => scan.completeness !== 'full').map((scan) =>
-    `${scan.name}: ${scan.completeness === 'error' ? 'quét lỗi' : `${scan.count}/${scan.total ?? '?'} UID, ${scan.paginationError ? 'lỗi phân trang; ' : ''}${scan.completeness === 'unknown' ? 'chưa xác định đầy đủ' : 'chưa đầy đủ'}`}`);
+    `${scan.name}: ${scan.completeness === 'error' ? 'quét lỗi' : `${scan.count}/${scan.total ?? '?'} UID, ${scan.paginationError ? 'lỗi phân trang; ' : ''}${scan.completeness === 'unknown' ? 'chưa xác định đầy đủ' : 'chưa đầy đủ'}${scan.skipped ? '; không gửi: quét ẩn chưa đầy đủ' : ''}`}`);
   return `📣 QC: ${s.status}\nNgười nhận duy nhất: ${s.total}\nThành công: ${s.success}\nThất bại: ${s.failed}\nChưa xác nhận: ${s.unconfirmed}\nChưa gửi: ${s.unsent}\nThời gian: ${s.elapsedSeconds} giây${reasons.length ? `\nLỗi gửi:\n${reasons.join('\n')}` : ''}${explanation}${scans.length ? `\nQuét nhóm:\n${scans.join('\n')}` : ''}`;
 }
 
@@ -136,16 +136,19 @@ export async function runQcCampaign({ api, store, groups, actor, chat, content, 
     for (const group of groups) {
       if (state.stopRequested) break;
       try {
-        const roster = readRoster(await api.getGroupInfo(group.id), group.id);
         let paginationError = false;
-        await completeRoster(api, group.id, roster, { onError(error) {
+        const roster = await loadGroupRoster(api, group.id, { onError(error) {
           if (isQcSessionLost(error)) throw error;
           paginationError = true;
+        }, onProfileError(error) {
+          if (isQcSessionLost(error)) throw error;
         } });
-        for (const { uid } of roster.members) if (uid !== own) uids.add(uid);
+        const skipped = roster.hiddenMembers && (!roster.detailedComplete || paginationError);
         state.scans.push({ id: group.id, name: group.name, count: roster.members.length, total: roster.total,
-          paginationError,
-          completeness: roster.total === null ? 'unknown' : !paginationError && roster.total === roster.members.length && !roster.hasMore ? 'full' : 'partial' });
+          paginationError, hiddenMembers: roster.hiddenMembers, skipped,
+          source: roster.detailedFetched ? 'getgi/v2' : 'getmg-v2', detailedCount: roster.detailedCount || 0,
+          completeness: skipped ? 'partial' : roster.total === null ? 'unknown' : !paginationError && roster.total === roster.members.length && !roster.hasMore ? 'full' : 'partial' });
+        if (!skipped) for (const { uid } of roster.members) if (uid !== own) uids.add(uid);
       } catch (error) {
         state.scans.push({ id: group.id, name: group.name, completeness: 'error' });
         if (isQcSessionLost(error)) { state.status = 'session_lost'; state.stopRequested = true; }

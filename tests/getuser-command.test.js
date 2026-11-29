@@ -397,3 +397,20 @@ test("getuser packs long profile names into bounded messages without losing memb
     assert.ok([...message.text.matchAll(/UID:/g)].length <= 20);
   }
 });
+
+test('getuser forces hidden pagination when cached total matches only admins and page flags are omitted', async t => {
+  fakeTime(t);
+  const pages = [];
+  const { api, sent } = fixture({ groupId: 'group-a', totalMember: 2, creatorId: '100', adminIds: ['200'],
+    memberIds: ['100', '200'], setting: { lockViewMember: 1 }, hasMoreMember: 0 }, {
+    async getGroupInfoV2(groupId, { mpage }) {
+      pages.push(mpage);
+      return { groupId, totalMember: 4, memberIds: mpage === 1 ? ['100', '200', '300'] : ['300', '400'] };
+    },
+  });
+  await finish(t, invoke(api));
+  assert.deepEqual(pages, [1, 2]);
+  assert.deepEqual(listedUids(sent), ['100', '200', '300', '400']);
+  assert.match(sent[0].text, /4\/4/);
+  assert.match(sent.find(entry => entry.text.includes('UID: 300')).text, /Người 300/);
+});

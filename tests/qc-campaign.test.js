@@ -228,3 +228,79 @@ test('QC does not stop on isolated refusals separated by successful recipients',
   assert.equal(result.failed, 9);
   assert.equal(result.unsent, 0);
 });
+
+test('QC uses the getuser hidden roster branch despite an apparently complete admin-only cache', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
+  const f = fixture(t), pages = [], profileRequests = [];
+  f.api.getGroupInfo = async () => ({ groupId: 'a', totalMember: 3, creatorId: '11', adminIds: ['12'],
+    memberIds: ['99', '11', '12'], setting: { lockViewMember: 1 }, hasMoreMember: 0 });
+  f.api.getGroupInfoV2 = async (id, { mpage, mcount }) => {
+    assert.equal(id, 'a'); assert.equal(mcount, 100); pages.push(mpage);
+    return { groupId: id, totalMember: 6, memberIds: mpage === 1 ? ['99', '11', '12', '21'] : ['21', '22', '23'] };
+  };
+  f.api.getGroupMembers = async refs => {
+    profileRequests.push(refs);
+    return { profiles: Object.fromEntries(refs.map(ref => [ref.split('_')[0], { displayName: 'Member' }])) };
+  };
+  const result = await finish(t, f.run({ groups: [{ id: 'a', name: 'Hidden' }] }));
+  assert.deepEqual(pages, [1, 2]);
+  assert.deepEqual(f.sent, ['11', '12', '21', '22', '23']);
+  assert.equal(result.scans[0].completeness, 'full');
+  assert.equal(result.scans[0].count, 6);
+  assert.equal(profileRequests.flat().length, 6);
+  const messages = [];
+  f.api.sendMessage = async payload => { messages.push(payload.msg); return { msgId: 'listing' }; };
+  const { getUserCommand } = await import('../src/service-debug/info-service/get-user.js');
+  await finish(t, getUserCommand(f.api, { type: 1, threadId: 'a', data: { uidFrom: '1' } }));
+  const listed = messages.flatMap(text => [...text.matchAll(/UID: (\d+)/g)].map(match => match[1]));
+  assert.deepEqual(listed.filter(uid => uid !== '99'), f.sent);
+});
+
+test('QC skips an unverified hidden admin-only roster when the hidden endpoint is missing, denied or incomplete', async t => {
+  for (const mode of ['missing', 'denied', 'empty', 'metadata', 'partial', 'unknown']) await t.test(mode, async t => {
+    const f = fixture(t);
+    f.api.getGroupInfo = async () => ({ groupId: 'a', totalMember: 3, memberIds: ['99', '11', '12'], setting: { lockViewMember: 1 } });
+    if (mode === 'denied') f.api.getGroupInfoV2 = async () => { throw new Error('denied'); };
+    if (mode === 'empty') f.api.getGroupInfoV2 = async () => ({ groupId: 'a', totalMember: 3, memberIds: [] });
+    if (mode === 'metadata') f.api.getGroupInfoV2 = async () => ({ groupId: 'a', totalMember: 3, creatorId: '11', adminIds: ['12'] });
+    if (mode === 'unknown') f.api.getGroupInfoV2 = async () => ({ groupId: 'a', memberIds: ['99', '11', '12', '21'] });
+    if (mode === 'partial') f.api.getGroupInfoV2 = async () => ({ groupId: 'a', totalMember: 3, memberIds: ['11'] });
+    const result = await f.run({ groups: [{ id: 'a', name: 'Hidden' }] });
+    assert.equal(f.sent.length, 0);
+    assert.equal(result.scans[0].skipped, true);
+    assert.equal(result.scans[0].completeness, 'partial');
+    assert.match(f.reports.at(-1), /quét ẩn chưa đầy đủ/);
+  });
+});
+
+test('QC sends only authoritative detailed UIDs for hidden groups, not stale cached admin IDs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
+  const f = fixture(t);
+  f.api.getGroupInfo = async () => ({ groupId: 'a', totalMember: 3, creatorId: '11', adminIds: ['12'], memberIds: ['99', '11', '12'], setting: { lockViewMember: 1 } });
+  f.api.getGroupInfoV2 = async () => ({ groupId: 'a', totalMember: 4, memberIds: ['99', '11', '21', '22'], hasMoreMember: 0 });
+  const result = await finish(t, f.run({ groups: [{ id: 'a', name: 'Hidden' }] }));
+  assert.deepEqual(f.sent, ['11', '21', '22']);
+  assert.equal(result.scans[0].source, 'getgi/v2');
+  assert.equal(result.scans[0].count, 4);
+  assert.equal(result.scans[0].completeness, 'full');
+});
+
+test('QC skips a failed hidden scan without losing independently verified visible-group recipients', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
+  const f = fixture(t);
+  f.api.getGroupInfo = async id => id === 'a'
+    ? { groupId: id, totalMember: 3, memberIds: ['99', '11', '12'], setting: { lockViewMember: 1 } }
+    : { groupId: id, totalMember: 3, memberIds: ['99', '14', '15'] };
+  const result = await finish(t, f.run());
+  assert.deepEqual(f.sent, ['14', '15']);
+  assert.equal(result.scans[0].skipped, true);
+  assert.equal(result.scans[1].completeness, 'full');
+});
+
+test('QC stops before sending when profile hydration loses the Zalo session', async t => {
+  const f = fixture(t);
+  f.api.getGroupMembers = async () => { throw Object.assign(new Error('Session expired'), { status: 401 }); };
+  const result = await f.run();
+  assert.equal(result.status, 'session_lost');
+  assert.equal(f.sent.length, 0);
+});
