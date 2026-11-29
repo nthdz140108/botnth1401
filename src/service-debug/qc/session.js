@@ -95,8 +95,35 @@ export class QcSession {
       await this.notify(chat, '🛑 Đã yêu cầu dừng QC. Không gửi tới người tiếp theo; tin đang gửi có thể hoàn tất.');
       return 'stopped';
     }
-    if (action) { await this.notify(chat, 'Dùng qc, qc status hoặc qc stop.'); return 'usage'; }
+    if (action && action !== 'retry') { await this.notify(chat, 'Dùng qc, qc status, qc stop hoặc qc retry.'); return 'usage'; }
     if (this.session) { await this.notify(chat, 'Bot đang có phiên QC hoạt động. Người khởi tạo dùng qc status hoặc qc stop.'); return 'busy'; }
+    if (action === 'retry') {
+      const state = this.store.state;
+      if (!state || !this.owns(context, state)) {
+        await this.notify(chat, 'Chỉ người khởi tạo tại cuộc chat gốc được tiếp tục QC.'); return 'not_owner';
+      }
+      const remaining = state.recipients.filter(r => ['pending', 'failed'].includes(r.status)).length;
+      if (!remaining) {
+        await this.notify(chat, 'Không còn người chưa gửi hoặc bị từ chối. Tin chưa xác nhận không được tự gửi lại để tránh trùng.'); return 'nothing_to_retry';
+      }
+      const retrySession = { actor, chat, phase: 'choosing', promptIds: [], groups: state.groups,
+        selected: state.groups, seen: new Set(), resume: true, expiresAt: this.now() + STEP_MS };
+      this.session = retrySession;
+      try {
+        state.status = 'content'; state.stopRequested = false; this.store.save();
+        const receipts = await this.notify(chat, `QC giữ ${remaining} người chưa gửi hoặc bị từ chối. Gửi lại nội dung trong 5 phút để tiếp tục; người đã thành công và chưa xác nhận sẽ được bỏ qua. Dùng qc stop để hủy.`);
+        if (this.session === retrySession) {
+          retrySession.promptIds = receipts.flatMap(qcMessageIds);
+          retrySession.phase = 'content'; retrySession.expiresAt = this.now() + STEP_MS;
+        }
+        return 'content';
+      } catch {
+        if (this.session === retrySession) {
+          this.session = null; state.status = 'interrupted'; this.store.save();
+        }
+        return 'error';
+      }
+    }
     const current = { actor, chat, phase: 'loading', promptIds: [], groups: [], selected: [], seen: new Set() };
     this.session = current;
     try {
@@ -155,7 +182,7 @@ export class QcSession {
     const quoted = quotedIds(m);
     const replyToPrompt = quoted.some((id) => s.promptIds.includes(id));
     // QC controls always remain commands, including when quoted.
-    if (parsed && (!replyToPrompt || (parsed.command === 'qc' && ['status', 'stop'].includes(parsed.commandParts[1]?.toLowerCase())))) return false;
+    if (parsed && (!replyToPrompt || (parsed.command === 'qc' && ['status', 'stop', 'retry'].includes(parsed.commandParts[1]?.toLowerCase())))) return false;
     const usableId = (value) => value != null && !['', '0', '-1'].includes(String(value).trim());
     const messageId = usableId(m.data.msgId) ? `global:${m.data.msgId}` : usableId(m.data.cliMsgId) ? `client:${m.data.cliMsgId}` : '';
     if (messageId && s.seen.has(messageId)) return true;
@@ -204,11 +231,13 @@ export class QcSession {
       return true;
     }
     const task = async () => {
-      try { return await runQcCampaign({ api: this.api, store: this.store, groups: s.selected, actor: s.actor, chat: s.chat, content, notify: (msg) => this.notify(s.chat, msg) }); }
+      try { return await runQcCampaign({ api: this.api, store: this.store, groups: s.selected, actor: s.actor, chat: s.chat, content, resume: Boolean(s.resume), notify: (msg) => this.notify(s.chat, msg) }); }
       finally { if (this.session === s) this.session = null; }
     };
     try {
-      s.phase = 'queued'; this.store.state.status = 'queued'; this.store.state.startedAt = Date.now(); this.store.save();
+      s.phase = 'queued'; this.store.state.status = 'queued';
+      if (!s.resume) this.store.state.startedAt = Date.now();
+      this.store.save();
       if (!this.broker?.submitBroadcast) throw new Error('Broadcast broker unavailable');
       const job = this.broker.submitBroadcast({ command: 'qc' }, task, { timeoutMs: 0 });
       if (job.rejected) throw new Error('Broadcast queue unavailable');

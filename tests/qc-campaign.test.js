@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { QcCheckpoint, classifyQcReceipt, runQcCampaign } from '../src/service-debug/qc/campaign.js';
+import { QcCheckpoint, classifyQcReceipt, runQcCampaign, qcReport } from '../src/service-debug/qc/campaign.js';
 import { createWorkloadBroker } from '../src/core/workload-broker.js';
 
 function fixture(t, extra = {}) {
@@ -148,7 +148,7 @@ test('QC timeout reports unconfirmed, forbids subsequent sends and holds task un
   assert.equal(result.unconfirmed,1);assert.equal(result.unsent,2);assert.equal(sends,1);
 });
 
-test('QC records individual refusals without skipping the remaining roster', async t => {
+test('QC preserves the remaining roster after consecutive 123 refusals', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
   const f = fixture(t);
   f.api.getGroupInfo = async () => ({ totalMember: 251, memberIds: Array.from({ length: 251 }, (_, i) => String(1000 + i)) });
@@ -159,13 +159,66 @@ test('QC records individual refusals without skipping the remaining roster', asy
       throw Object.assign(new Error('Không thể nhận tin nhắn từ bạn.'), { name: 'ZaloApiError', code: 123, status: 200 });
     }, cleanup() {},
   } }));
-  assert.equal(result.status, 'completed');
+  assert.equal(result.status, 'delivery_blocked');
   assert.equal(result.success, 2);
-  assert.equal(result.failed, 249);
-  assert.equal(result.unsent, 0);
+  assert.equal(result.failed, 5);
+  assert.equal(result.unsent, 244);
   assert.equal(f.store.state.recipients[2].errorCode, '123');
-  assert.match(f.reports.at(-1), /123.*249/);
-  assert.equal(new QcCheckpoint(f.store.file).state.status, 'completed');
+  assert.match(f.reports.at(-1), /qc retry/);
+  assert.equal(new QcCheckpoint(f.store.file).state.status, 'delivery_blocked');
+});
+
+test('QC retry after restart sends only definite failures and pending recipients', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'c', type: 1 }, groups: [{ id: 'a', name: 'A' }] });
+  f.store.state.status = 'stopped';
+  f.store.state.recipients = [{ uid: '11', status: 'success' }, { uid: '12', status: 'failed', errorCode: '123' },
+    { uid: '13', status: 'unconfirmed' }, { uid: '14', status: 'pending' }];
+  f.store.save();
+  const store = new QcCheckpoint(f.store.file), id = store.state.id;
+  store.state.status = 'queued'; store.save();
+  f.api.getGroupInfo = async () => { assert.fail('retry must use the saved recipient set'); };
+  const result = await finish(t, f.run({ store, resume: true }));
+  assert.deepEqual(f.sent, ['14', '12'], 'try untouched recipients before retrying earlier refusals');
+  assert.equal(result.id, id);
+  assert.equal(result.success, 3); assert.equal(result.unconfirmed, 1); assert.equal(result.failed, 0);
+  assert.equal(store.state.recipients[1].errorCode, undefined);
+});
+
+test('QC retry refuses an owner mismatch before changing the checkpoint', async t => {
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'c', type: 1 } });
+  f.store.state.recipients = [{ uid: '11', status: 'pending' }]; f.store.save();
+  await assert.rejects(f.run({ resume: true, actor: '2' }), /owner|origin/i);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.store.state.actor, '1');
+});
+
+test('QC retry status does not report old refusal codes as current failures for pending recipients', () => {
+  const report = qcReport({ status: 'queued', startedAt: Date.now(), recipients: [
+    { uid: '11', status: 'pending', errorCode: '123' }, { uid: '12', status: 'failed', errorCode: '127' },
+  ] });
+  assert.doesNotMatch(report, /Mã 123/);
+  assert.match(report, /Mã 127: 1/);
+});
+
+test('QC repeated retries advance through untouched batches despite persistent 123 refusals', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1700000000000 });
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'c', type: 1 }, groups: [{ id: 'a', name: 'A' }] });
+  f.store.state.recipients = Array.from({ length: 20 }, (_, i) => ({ uid: String(100 + i),
+    status: i < 5 ? 'failed' : 'pending', ...(i < 5 && { errorCode: '123' }) }));
+  const attempted = [];
+  for (let turn = 0; turn < 3; turn++) {
+    f.store.state.status = 'queued'; f.store.state.stopRequested = false; f.store.save();
+    await finish(t, f.run({ resume: true, content: { async send(uid) {
+      attempted.push(uid);
+      throw Object.assign(new Error('denied'), { name: 'ZaloApiError', code: 123 });
+    }, cleanup() {} } }));
+  }
+  assert.deepEqual(attempted, ['105','106','107','108','109','110','111','112','113','114','115','116','117','118','119']);
+  assert.equal(f.store.state.recipients.filter(r => r.status === 'pending').length, 0);
 });
 
 test('QC reaches deliverable members after five refusals instead of blocking the entire group', async t => {

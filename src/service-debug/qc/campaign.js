@@ -85,16 +85,18 @@ export function qcReport(state) {
   const s = qcSummary(state);
   const errors = new Map();
   for (const r of s.recipients || []) {
-    if (r.errorCode) errors.set(r.errorCode, (errors.get(r.errorCode) || 0) + 1);
+    if (r.status === 'failed' && r.errorCode) errors.set(r.errorCode, (errors.get(r.errorCode) || 0) + 1);
   }
   const reasons = [...errors].sort((a, b) => b[1] - a[1]).slice(0, 5)
     .map(([code, count]) => `Mã ${code}: ${count} người`);
   const explanation = s.status === 'delivery_blocked'
-    ? '\nLượt cũ đã dừng sau 5 lỗi người nhận. Bản hiện tại tiếp tục với UID tiếp theo khi gặp lỗi 123/126/127; các mã này không đủ để kết luận toàn bộ tài khoản bị chặn.'
-    : s.status === 'rate_limited' ? '\nĐã dừng: Zalo giới hạn gửi tin (429). Chờ tài khoản hết giới hạn trước khi tạo lượt mới.' : '';
+    ? '\nĐã tạm dừng sau 5 lần Zalo trả mã 123 liên tiếp; chưa xác định nguyên nhân từ chối. Danh sách còn lại đã được giữ.'
+    : s.status === 'rate_limited' ? '\nĐã dừng: Zalo giới hạn gửi tin (429). Danh sách còn lại đã được giữ.' : '';
+  const retry = (s.recipients || []).some(r => ['pending', 'failed'].includes(r.status))
+    ? '\nDùng qc retry rồi gửi lại nội dung để tiếp tục phần chưa gửi hoặc bị từ chối. Người đã thành công hoặc chưa xác nhận sẽ không được gửi lại.' : '';
   const scans = (s.scans || []).filter((scan) => scan.completeness !== 'full').map((scan) =>
     `${scan.name}: ${scan.completeness === 'error' ? 'quét lỗi' : `${scan.count}/${scan.total ?? '?'} UID, ${scan.paginationError ? 'lỗi phân trang; ' : ''}${scan.completeness === 'unknown' ? 'chưa xác định đầy đủ' : 'chưa đầy đủ'}${scan.skipped ? '; không gửi: quét ẩn chưa đầy đủ' : ''}`}`);
-  return `📣 QC: ${s.status}\nNgười nhận duy nhất: ${s.total}\nThành công: ${s.success}\nThất bại: ${s.failed}\nChưa xác nhận: ${s.unconfirmed}\nChưa gửi: ${s.unsent}\nThời gian: ${s.elapsedSeconds} giây${reasons.length ? `\nLỗi gửi:\n${reasons.join('\n')}` : ''}${explanation}${scans.length ? `\nQuét nhóm:\n${scans.join('\n')}` : ''}`;
+  return `📣 QC: ${s.status}\nNgười nhận duy nhất: ${s.total}\nThành công: ${s.success}\nThất bại: ${s.failed}\nChưa xác nhận: ${s.unconfirmed}\nChưa gửi: ${s.unsent}\nThời gian: ${s.elapsedSeconds} giây${reasons.length ? `\nLỗi gửi:\n${reasons.join('\n')}` : ''}${explanation}${retry}${scans.length ? `\nQuét nhóm:\n${scans.join('\n')}` : ''}`;
 }
 
 function receiptError(value) {
@@ -125,47 +127,65 @@ function classifyError(error) {
   return 'unconfirmed';
 }
 
-export async function runQcCampaign({ api, store, groups, actor, chat, content, notify, sendTimeoutMs = 30000 }) {
+export async function runQcCampaign({ api, store, groups, actor, chat, content, notify, sendTimeoutMs = 30000, resume = false }) {
+  if (resume && (!store.state || store.state.status !== 'queued' || store.state.actor !== actor
+    || store.state.chat.threadId !== chat.threadId || store.state.chat.type !== chat.type)) {
+    await content.cleanup();
+    throw new Error('QC retry owner/origin mismatch or campaign is not queued');
+  }
   const state = store.state?.status === 'queued' ? store.state : store.begin({ actor, chat, groups });
   let lateSend = null;
   let reportSent = false;
   try {
-    state.status = 'scanning'; store.save();
     const uids = new Set();
-    const own = String(api.getOwnId());
-    for (const group of groups) {
-      if (state.stopRequested) break;
-      try {
-        let paginationError = false;
-        const roster = await loadGroupRoster(api, group.id, { onError(error) {
-          if (isQcSessionLost(error)) throw error;
-          paginationError = true;
-        }, onProfileError(error) {
-          if (isQcSessionLost(error)) throw error;
-        } });
-        const skipped = roster.hiddenMembers && (!roster.detailedComplete || paginationError);
-        state.scans.push({ id: group.id, name: group.name, count: roster.members.length, total: roster.total,
-          paginationError, hiddenMembers: roster.hiddenMembers, skipped,
-          source: roster.detailedFetched ? 'getgi/v2' : 'getmg-v2', detailedCount: roster.detailedCount || 0,
-          completeness: skipped ? 'partial' : roster.total === null ? 'unknown' : !paginationError && roster.total === roster.members.length && !roster.hasMore ? 'full' : 'partial' });
-        if (!skipped) for (const { uid } of roster.members) if (uid !== own) uids.add(uid);
-      } catch (error) {
-        state.scans.push({ id: group.id, name: group.name, completeness: 'error' });
-        if (isQcSessionLost(error)) { state.status = 'session_lost'; state.stopRequested = true; }
+    let candidates;
+    if (resume) {
+      delete state.endedAt;
+      // Earlier refusals must not repeatedly starve untouched recipients.
+      candidates = [...state.recipients.filter(r => r.status === 'pending'),
+        ...state.recipients.filter(r => r.status === 'failed')];
+      for (const recipient of candidates) uids.add(recipient.uid);
+    } else {
+      state.status = 'scanning'; store.save();
+      const own = String(api.getOwnId());
+      for (const group of groups) {
+        if (state.stopRequested) break;
+        try {
+          let paginationError = false;
+          const roster = await loadGroupRoster(api, group.id, { onError(error) {
+            if (isQcSessionLost(error)) throw error;
+            paginationError = true;
+          }, onProfileError(error) {
+            if (isQcSessionLost(error)) throw error;
+          } });
+          const skipped = roster.hiddenMembers && (!roster.detailedComplete || paginationError);
+          state.scans.push({ id: group.id, name: group.name, count: roster.members.length, total: roster.total,
+            paginationError, hiddenMembers: roster.hiddenMembers, skipped,
+            source: roster.detailedFetched ? 'getgi/v2' : 'getmg-v2', detailedCount: roster.detailedCount || 0,
+            completeness: skipped ? 'partial' : roster.total === null ? 'unknown' : !paginationError && roster.total === roster.members.length && !roster.hasMore ? 'full' : 'partial' });
+          if (!skipped) for (const { uid } of roster.members) if (uid !== own) uids.add(uid);
+        } catch (error) {
+          state.scans.push({ id: group.id, name: group.name, completeness: 'error' });
+          if (isQcSessionLost(error)) { state.status = 'session_lost'; state.stopRequested = true; }
+        }
+        store.save();
       }
-      store.save();
-    }
-    state.recipients = [...uids].map((uid) => ({ uid, status: 'pending' }));
+      state.recipients = [...uids].map((uid) => ({ uid, status: 'pending' }));
+      candidates = state.recipients;
+      }
     store.save();
     if (!state.stopRequested && state.recipients.length) {
       // Failure to notify the origin must prevent an unannounced campaign.
       await notify(`📣 Bắt đầu gửi quảng cáo tới ${uids.size} thành viên duy nhất thuộc ${groups.length} nhóm: ${groups.map((g) => g.name).join(', ')}.`);
       state.status = 'sending'; store.save();
       let lastFinished = null;
-      for (const recipient of state.recipients) {
+      let consecutive123 = 0;
+      for (const recipient of candidates) {
         if (state.stopRequested) break;
+        if (recipient.status !== 'pending' && !(resume && recipient.status === 'failed')) continue;
         if (lastFinished !== null) await sleep(Math.max(0, 1000 - (Date.now() - lastFinished)));
         if (state.stopRequested) break;
+        delete recipient.errorCode; delete recipient.httpStatus;
         recipient.status = 'inflight'; store.save();
         let timer;
         const pending = Promise.resolve().then(() => content.send(recipient.uid));
@@ -192,6 +212,10 @@ export async function runQcCampaign({ api, store, groups, actor, chat, content, 
         }
         if (!state.stopRequested && (Number(error?.status) === 429 || recipient.errorCode === '429')) {
           state.status = 'rate_limited'; state.stopRequested = true;
+        }
+        consecutive123 = recipient.status === 'failed' && recipient.errorCode === '123' ? consecutive123 + 1 : 0;
+        if (!state.stopRequested && consecutive123 >= 5) {
+          state.status = 'delivery_blocked'; state.stopRequested = true;
         }
         lastFinished = Date.now(); store.save();
       }

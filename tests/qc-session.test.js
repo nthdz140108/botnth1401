@@ -172,3 +172,49 @@ test('QC falls back to client ID when global message ID is zero',async(t)=>{
   await f.manager.input(selected);const ad=f.ctx('ad');ad.message.data.msgId='0';ad.message.data.cliMsgId='11';
   await f.manager.input(ad);assert.equal(f.jobs.length,1);await f.jobs[0]();assert.equal(f.sent.length,1);
 });
+
+test('QC retry requires the original owner and queues saved recipients without selecting groups again', async t => {
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'origin', type: 1 }, groups: [{ id: 'g1', name: 'A' }] });
+  f.store.state.status = 'completed';
+  f.store.state.recipients = [{ uid: '10', status: 'success' }, { uid: '11', status: 'failed', errorCode: '123' },
+    { uid: '12', status: 'unconfirmed' }]; f.store.save();
+  const wrong = f.ctx(); wrong.message.data.uidFrom = '2'; wrong.args = ['retry'];
+  assert.equal(await f.manager.command(wrong), 'not_owner');
+  assert.equal(f.manager.session, null);
+  assert.equal(await f.manager.command({ ...f.ctx(), args: ['retry'] }), 'content');
+  assert.equal(f.manager.session.phase, 'content');
+  assert.equal(f.jobs.length, 0);
+  await f.manager.input(f.ctx('original ad'));
+  assert.equal(f.jobs.length, 1);
+  await f.jobs[0]();
+  assert.deepEqual(f.sent, [{ uid: '11', content: 'original ad' }]);
+  assert.equal(f.store.state.recipients.length, 3);
+  assert.equal(f.store.state.recipients[0].status, 'success');
+  assert.equal(f.store.state.recipients[2].status, 'unconfirmed');
+});
+
+test('QC retry never opens a new content session when only successful or ambiguous sends remain', async t => {
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'origin', type: 1 } });
+  f.store.state.status = 'completed';
+  f.store.state.recipients = [{ uid: '11', status: 'success' }, { uid: '12', status: 'unconfirmed' }]; f.store.save();
+  assert.equal(await f.manager.command({ ...f.ctx(), args: ['retry'] }), 'nothing_to_retry');
+  assert.equal(f.manager.session, null);
+  assert.equal(f.jobs.length, 0);
+});
+
+test('QC retry reserves the session until its prompt succeeds', async t => {
+  const f = fixture(t);
+  f.store.begin({ actor: '1', chat: { threadId: 'origin', type: 1 } });
+  f.store.state.status = 'delivery_blocked';
+  f.store.state.recipients = [{ uid: '11', status: 'failed', errorCode: '123' }]; f.store.save();
+  let release;
+  f.manager.notify = () => new Promise(resolve => { release = resolve; });
+  const pending = f.manager.command({ ...f.ctx(), args: ['retry'] });
+  while (!release) await new Promise(setImmediate);
+  assert.equal(await f.manager.input(f.ctx('too early')), false);
+  assert.equal(f.jobs.length, 0);
+  release([]); await pending;
+  assert.equal(f.manager.session.phase, 'content');
+});
