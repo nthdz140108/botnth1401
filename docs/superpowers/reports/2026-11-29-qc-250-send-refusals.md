@@ -45,3 +45,16 @@ No new runtime patch, sender-account rotation, message rewriting, alternate-tran
 Main was restarted only for the controlled session comparison and restoration; persisted campaign data and child-account configuration were retained. The temporary upstream SDK was installed under an isolated `/tmp` directory with install scripts disabled, never into production `node_modules`. Temporary credential material and debugging helpers were removed, and the diagnostic inspector was verified closed. Existing redacted attempt results are retained privately on the VPS.
 
 No production source changed in this investigation, so no new regression-test success or software-fix completion is claimed.
+
+## Follow-up: live delivery recovered without a runtime change
+
+Later on 2026-11-29, the same Main process (PID 731019), release `faaa55aad434499e837271057840b97313de977a`, account and approved diagnostic recipient produced server ACKs again:
+
+- The strict single-attempt runtime endpoint sent the same neutral diagnostic sentence, returning server message ID `8543183555341`. A persisted outgoing `webchat` echo matched both the sender and recipient.
+- The real `prepareQcContent` and `runQcCampaign` sent the original 29-character campaign text, returning server message ID `8543187010623`. The isolated campaign reported completed, one recipient, one success, zero failures and zero unconfirmed. Its roster adapter intentionally contained only the approved diagnostic recipient and the bot itself; origin notifications were captured locally. This does not validate the full hidden-group campaign or the workload broker.
+
+The first runner probe stopped at a source-data guard before preparing or sending content; its result is not counted as a delivery attempt. The follow-up used the already recorded original campaign text. The inspector was verified closed afterward. Main remained ready with its listener connected, without a restart or source change.
+
+This changes the observed status from consistently refused to a successful bounded live test. Recovery in the unchanged process shows that the refusal depends on changing provider/session conditions; it does not identify the exact restriction, quota, duration or recipient-side condition. A 250-person campaign has not been replayed, and a permanent software repair must not be inferred from these two ACKs. No pacing, retry, protocol or cookie patch is justified by this observation alone.
+
+Fresh focused verification: `node --test tests/qc-campaign.test.js tests/qc-content.test.js tests/qc-strict-send.test.js` completed with 69 passes and zero failures. No runtime source changed in this follow-up.
