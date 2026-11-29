@@ -154,3 +154,47 @@ test("dashboard socket connect and disconnect stay out of terminal stdout", asyn
     }
   });
 });
+
+test('runtime single-attempt send preserves QC policy, server ACK and provider refusal', async () => {
+  await withTempDashboardRoot(async ({ root, port }) => {
+    const module = await import(`../../src/web-service/web-server.js?single=${Date.now()}`);
+    const { isSingleAttemptRequestScope } = await import('../../src/api-zalo/request-policy.js');
+    const { getInternalSecret } = await import('../../src/commands/mybot/System/mybot-command-relay.js');
+    let calls = 0;
+    await module.startWebServer({ async sendMessage(payload, uid, type) {
+      calls++;
+      assert.equal(isSingleAttemptRequestScope(), true);
+      assert.equal(payload.strict, true);
+      assert.equal(payload.linkOn, false);
+      assert.equal(uid, '11');
+      assert.equal(type, 0);
+      if (payload.msg === 'ambiguous') return { clientId: 'local-only' };
+      if (payload.msg === 'refused') throw Object.assign(new Error('denied'), { code: 123, status: 200 });
+      return { message: { msgId: 'server-ack' }, attachment: [], link: null };
+    } }, { projectRoot: root });
+    const headers = { 'content-type': 'application/json', 'x-internal-secret': getInternalSecret({ projectRoot: root }) };
+    const send = text => fetch(`http://127.0.0.1:${port}/internal/runtime/send-message`, {
+      method: 'POST', headers, body: JSON.stringify({ threadId: '11', threadType: 'user', text, singleAttempt: true }),
+    });
+    try {
+      const ok = await send('allowed');
+      assert.equal(ok.status, 200);
+      assert.equal((await ok.json()).receipt.message.msgId, 'server-ack');
+      const refused = await send('refused');
+      assert.equal(refused.status, 502);
+      const failure = await refused.json();
+      assert.equal(failure.providerCode, 123);
+      assert.equal(failure.providerStatus, 200);
+      const ambiguous = await send('ambiguous');
+      assert.equal(ambiguous.status, 202);
+      const unknown = await ambiguous.json();
+      assert.equal(unknown.sent, false);
+      assert.equal(unknown.delivery, 'unconfirmed');
+      const media = await fetch(`http://127.0.0.1:${port}/internal/runtime/send-message`, {
+        method: 'POST', headers, body: JSON.stringify({ threadId: '11', threadType: 'user', text: 'allowed', mediaUrl: 'https://example.com/video.mp4', singleAttempt: true }),
+      });
+      assert.equal(media.status, 400);
+      assert.equal(calls, 3);
+    } finally { await module.closeWebServer(); }
+  });
+});

@@ -15,6 +15,7 @@ import { writeReloadRequest } from "../commands/mybot/System/reload-request.js";
 import { getInternalSecret } from "../commands/mybot/System/mybot-command-relay.js";
 import { requestRestartForBot } from "../utils/util.js";
 import { ThreadType } from "zca-js";
+import { withSingleAttemptRequests } from "../api-zalo/request-policy.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -510,6 +511,10 @@ export async function startWebServer(api, options = {}) {
     const targetType = threadTypeRaw === "user" || threadTypeRaw === "0" ? ThreadType.User : ThreadType.Group;
     const text = String(req.body?.text || "").trim();
     const mediaUrl = String(req.body?.mediaUrl || "").trim();
+    const singleAttempt = req.body?.singleAttempt === true;
+    if (singleAttempt && mediaUrl) {
+      return res.status(400).json({ success: false, code: "INVALID_MESSAGE", error: "Single-attempt diagnostics only supports text." });
+    }
     if (!threadId || (!text && !mediaUrl)) {
       return res.status(400).json({ success: false, code: "INVALID_MESSAGE", error: "Thiếu threadId hoặc nội dung tin nhắn." });
     }
@@ -518,11 +523,22 @@ export async function startWebServer(api, options = {}) {
         await activeWebApi.sendVideo({ videoUrl: mediaUrl, thumbnailUrl: mediaUrl, msg: text, duration: 15000, width: 720, height: 1280 }, threadId, targetType);
       } else {
         const finalText = mediaUrl ? (text ? `${text}\n${mediaUrl}` : mediaUrl) : text;
+        if (singleAttempt) {
+          const receipt = await withSingleAttemptRequests(() => activeWebApi.sendMessage(
+            { msg: finalText, strict: true, linkOn: false }, threadId, targetType,
+          ));
+          const { classifyQcReceipt } = await import("../service-debug/qc/campaign.js");
+          const delivery = classifyQcReceipt(receipt);
+          const sent = delivery === "success";
+          return res.status(sent ? 200 : delivery === "failed" ? 502 : 202)
+            .json({ success: sent, sent, delivery, threadId, threadType: threadTypeRaw, receipt });
+        }
         await activeWebApi.sendMessage({ msg: finalText }, threadId, targetType);
       }
       return res.json({ success: true, sent: true, threadId, threadType: threadTypeRaw });
     } catch (error) {
-      return res.status(502).json({ success: false, code: "SEND_FAILED", error: error?.message || "Không gửi được tin nhắn qua Zalo." });
+      return res.status(502).json({ success: false, code: "SEND_FAILED", error: error?.message || "Không gửi được tin nhắn qua Zalo.",
+        ...(singleAttempt && { providerCode: error?.code ?? null, providerStatus: error?.status ?? null }) });
     }
   });
 

@@ -185,3 +185,14 @@ test('QC sends the same card and phone after one native QR lookup', async t => {
     ['12', { contactUid: '345', qrCodeUrl, phone: '0912345678' }],
   ]);
 });
+
+test('native strict text propagates outer Zalo refusal even outside QC request scope', async t => {
+  const { api, requests } = await transport(t, { respond(_req, res) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error_code: 123, error_message: 'Không thể nhận tin nhắn từ bạn.' }));
+  } });
+  await assert.rejects(sendMessageFactory(api)({ msg: 'original', strict: true, linkOn: false }, '11', 0), {
+    name: 'ZaloApiError', code: 123, status: 200,
+  });
+  assert.equal(requests.length, 1);
+});

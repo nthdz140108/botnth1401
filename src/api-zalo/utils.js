@@ -557,8 +557,16 @@ export async function handleZaloResponse(response) {
       return result;
     }
     const jsonData = JSON.parse(bodyText);
-    if (singleAttemptScope && jsonData?.error_code && jsonData.error_code != 0) {
-      throw new ZaloApiError(jsonData.error_message || "Zalo rejected the request", jsonData.error_code, response.status);
+    if (jsonData?.error_code && jsonData.error_code != 0) {
+      if (singleAttemptScope) {
+        throw new ZaloApiError(jsonData.error_message || "Zalo rejected the request", jsonData.error_code, response.status);
+      }
+      result.error = {
+        message: jsonData.error_message || "Zalo rejected the request",
+        code: jsonData.error_code,
+        status: response.status,
+      };
+      return result;
     }
     if (!jsonData.data && jsonData.data !== "") {
       return { data: null, error: null };
